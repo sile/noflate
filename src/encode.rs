@@ -451,6 +451,16 @@ fn write_symbols(
 /// a second symbol of frequency 1 produces the complete code `{length 1,
 /// length 1}` instead. The symbol is never emitted, so the encoded bytes for
 /// the block are unchanged apart from the header describing the code.
+///
+/// Only the literal/length alphabet needs this. Decoding the emitted headers
+/// shows the code-length code always carries at least two symbols (1 and 18),
+/// and the distance code is a single 1-bit symbol whenever the block emits no
+/// match, which strict decoders accept and small inputs produce routinely. If a
+/// decoder that rejects a single-symbol distance code shows up, mirror this
+/// helper for `distances: &mut [usize; 30]` (same guard, same spare-symbol
+/// assignment) and call it alongside this one; that too only rewrites the
+/// header, and `empty_input_dynamic_block_is_complete` should then also assert
+/// two or more used symbols on the HDIST half.
 fn ensure_literal_code_is_not_single_symbol(literal_frequencies: &mut [usize; 286]) {
     let mut used = literal_frequencies
         .iter()
@@ -544,9 +554,9 @@ mod tests {
     use crate::symbol::{BITWIDTH_CODE_ORDER, END_OF_BLOCK, MAX_BITS};
 
     /// RFC 1951 leaves undersubscribed literal/length codes open to
-    /// interpretation, and strict decoders (`fdeflate`, Wuffs) reject a code
-    /// whose only symbol is end-of-block. An empty stream used to emit exactly
-    /// that, making its output undecodable for them.
+    /// interpretation, and strict decoders reject a code whose only symbol is
+    /// end-of-block. An empty stream used to emit exactly that, making its
+    /// output undecodable for them.
     #[test]
     fn literal_code_is_never_a_lone_end_of_block_symbol() {
         let mut frequencies = [0usize; 286];
