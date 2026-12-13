@@ -352,6 +352,7 @@ impl Encoder {
         if !has_distance {
             distance_frequencies[0] = 1;
         }
+        ensure_literal_code_is_not_single_symbol(&mut literal_frequencies);
 
         let literal_lengths = length_limited_code_lengths(&literal_frequencies, MAX_BITS);
         let distance_lengths = length_limited_code_lengths(&distance_frequencies, MAX_BITS);
@@ -442,6 +443,32 @@ fn write_symbols(
     literal_encoder.encode(w, END_OF_BLOCK);
 }
 
+/// Add an unused literal to `literal_frequencies` when end-of-block is the only
+/// symbol in the literal/length alphabet.
+///
+/// A lone symbol yields the undersubscribed one-symbol code `[length 1]`, which
+/// RFC 1951 does not clearly permit and several strict decoders reject. Adding
+/// a second symbol of frequency 1 produces the complete code `{length 1,
+/// length 1}` instead. The symbol is never emitted, so the encoded bytes for
+/// the block are unchanged apart from the header describing the code.
+fn ensure_literal_code_is_not_single_symbol(literal_frequencies: &mut [usize; 286]) {
+    let mut used = literal_frequencies
+        .iter()
+        .enumerate()
+        .filter(|&(_, &frequency)| frequency > 0)
+        .map(|(symbol, _)| symbol);
+    if used.clone().count() != 1 || used.next() != Some(END_OF_BLOCK as usize) {
+        return;
+    }
+    // Prefer a byte literal; any unused entry works, including a length symbol,
+    // since the Huffman code is what strict decoders validate.
+    let spare = literal_frequencies
+        .iter()
+        .position(|&frequency| frequency == 0)
+        .expect("the alphabet has 286 symbols but only end-of-block is used");
+    literal_frequencies[spare] = 1;
+}
+
 fn build_bitwidth_codes(
     literal: &HuffmanEncoder,
     literal_code_count: usize,
@@ -509,8 +536,138 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::{EncodeOptions, Encoder};
+    use super::{
+        EncodeOptions, Encoder, ensure_literal_code_is_not_single_symbol,
+        length_limited_code_lengths,
+    };
     use crate::deflate::{Decoder, decompress};
+    use crate::symbol::{BITWIDTH_CODE_ORDER, END_OF_BLOCK, MAX_BITS};
+
+    /// RFC 1951 leaves undersubscribed literal/length codes open to
+    /// interpretation, and strict decoders (`fdeflate`, Wuffs) reject a code
+    /// whose only symbol is end-of-block. An empty stream used to emit exactly
+    /// that, making its output undecodable for them.
+    #[test]
+    fn literal_code_is_never_a_lone_end_of_block_symbol() {
+        let mut frequencies = [0usize; 286];
+        frequencies[END_OF_BLOCK as usize] = 1;
+        ensure_literal_code_is_not_single_symbol(&mut frequencies);
+
+        let widths = length_limited_code_lengths(&frequencies, MAX_BITS);
+
+        // A complete code over two symbols is exactly two 1-bit codes; a single
+        // 1-bit code would leave half the code space unassigned.
+        let used = widths.iter().filter(|&&width| width > 0).count();
+        assert_eq!(used, 2, "literal/length code must not be a one-symbol code");
+        assert_eq!(widths[END_OF_BLOCK as usize], 1);
+        let assigned: usize = widths
+            .iter()
+            .filter(|&&width| width > 0)
+            .map(|&width| 1usize << (MAX_BITS - width))
+            .sum();
+        assert_eq!(assigned, 1usize << MAX_BITS, "code must be complete");
+    }
+
+    #[test]
+    fn non_empty_block_keeps_its_symbols() {
+        // A block that already uses real symbols must be left untouched.
+        let mut frequencies = [0usize; 286];
+        frequencies[END_OF_BLOCK as usize] = 1;
+        frequencies[b'a' as usize] = 1;
+        let before = frequencies;
+        ensure_literal_code_is_not_single_symbol(&mut frequencies);
+        assert_eq!(frequencies, before);
+    }
+
+    /// Decode the literal/length code lengths out of an encoded dynamic-block
+    /// header, so the emitted code can be inspected directly rather than
+    /// trusted.
+    fn dynamic_literal_code_lengths(encoded: &[u8]) -> Vec<u8> {
+        use crate::bit::BitReader;
+        use crate::huffman::HuffmanDecoder;
+
+        let mut reader = BitReader::new(encoded);
+        assert!(
+            reader.read_bit().expect("read is_final"),
+            "expected final block"
+        );
+        assert_eq!(
+            reader.read_bits(2).expect("read btype"),
+            0b10,
+            "expected dynamic block"
+        );
+        let hlit = reader.read_bits(5).expect("read hlit") as usize + 257;
+        let hdist = reader.read_bits(5).expect("read hdist") as usize + 1;
+        let hclen = reader.read_bits(4).expect("read hclen") as usize + 4;
+
+        let mut bitwidth_lengths = vec![0u8; 19];
+        for &index in BITWIDTH_CODE_ORDER.iter().take(hclen) {
+            bitwidth_lengths[index] = reader.read_bits(3).expect("read code length") as u8;
+        }
+        let bitwidth_decoder = HuffmanDecoder::from_code_lengths(&bitwidth_lengths, None, None)
+            .expect("bad code-length code");
+
+        let mut lengths = Vec::<u8>::with_capacity(hlit + hdist);
+        while lengths.len() < hlit + hdist {
+            match bitwidth_decoder
+                .decode(&mut reader)
+                .expect("bad code lengths")
+            {
+                symbol @ 0..=15 => lengths.push(symbol as u8),
+                16 => {
+                    let previous = *lengths.last().expect("repeat with no previous length");
+                    let repeat = reader.read_bits(2).expect("read repeat") as usize + 3;
+                    lengths.extend(core::iter::repeat_n(previous, repeat));
+                }
+                17 => {
+                    let repeat = reader.read_bits(3).expect("read zeros") as usize + 3;
+                    lengths.extend(core::iter::repeat_n(0, repeat));
+                }
+                18 => {
+                    let repeat = reader.read_bits(7).expect("read zeros") as usize + 11;
+                    lengths.extend(core::iter::repeat_n(0, repeat));
+                }
+                symbol => unreachable!("code-length alphabet has no symbol {symbol}"),
+            }
+        }
+        assert_eq!(
+            lengths.len(),
+            hlit + hdist,
+            "code lengths overran HLIT+HDIST"
+        );
+        lengths.truncate(hlit);
+        lengths
+    }
+
+    #[test]
+    fn empty_input_dynamic_block_is_complete() {
+        let compressed = compress_with(EncodeOptions::new(), b"");
+        assert_eq!(decompress(&compressed).expect("decompress failed"), b"");
+        assert_eq!(
+            compressed[0] & 0b110,
+            0b100,
+            "expected a final dynamic block"
+        );
+
+        let widths = dynamic_literal_code_lengths(&compressed);
+        let used = widths.iter().filter(|&&width| width > 0).count();
+        assert!(
+            used >= 2,
+            "literal/length code must not be a lone end-of-block symbol: {widths:?}"
+        );
+        // A complete code fills the whole code space.
+        let max_width = *widths.iter().max().expect("no code lengths");
+        let assigned: usize = widths
+            .iter()
+            .filter(|&&width| width > 0)
+            .map(|&width| 1usize << (max_width - width))
+            .sum();
+        assert_eq!(
+            assigned,
+            1usize << max_width,
+            "literal/length code must be complete: {widths:?}"
+        );
+    }
 
     fn compress_with(opts: EncodeOptions, input: &[u8]) -> Vec<u8> {
         let mut e = Encoder::with_options(opts);
