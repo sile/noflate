@@ -457,7 +457,7 @@ fn ensure_literal_code_is_not_single_symbol(literal_frequencies: &mut [usize; 28
         .enumerate()
         .filter(|&(_, &frequency)| frequency > 0)
         .map(|(symbol, _)| symbol);
-    if used.clone().count() != 1 || used.next() != Some(END_OF_BLOCK as usize) {
+    if used.next() != Some(END_OF_BLOCK as usize) || used.next().is_some() {
         return;
     }
     // Prefer a byte literal; any unused entry works, including a length symbol,
